@@ -1,15 +1,22 @@
 //--------------------------------------------------------------------------
-// Uncanny Eyes -- Teensy 4.1 + two GC9A01A 240x240 round displays
-// Bmonster Laboratory build: MPU6050 gaze control, any-size eye artwork,
-// on-screen eye zoom.
+// Uncanny Eyes -- Teensy 4.1 + two round TFT displays
+// Bmonster Laboratory build: GC9A01A (240x240) or GC9B72 (360x360) screens,
+// MPU6050 gaze control, light squint, any-size eye artwork, eye zoom.
 //
 // Based on Adafruit's Uncanny Eyes, written by Phil Burgess / Paint Your
 // Dragon for Adafruit Industries (MIT license). Please support Adafruit and
 // open-source hardware by purchasing products from Adafruit!
+// GC9B72 360x360 support (driver + strip/DMA drawing) contributed by
+// Jamie Hall.
 //
 // Settings are at the top of this file and in config.h (eye style, pins,
 // blink, pupil, joystick, light sensor).
 //--------------------------------------------------------------------------
+
+// ======================= WHICH SCREENS DO YOU HAVE? ======================
+// Pick ONE. Everything else works the same on both.
+#define SCREEN_GC9A01A       // 1.28" round, 240x240
+// #define SCREEN_GC9B72     // round, 360x360 (extra settings in config.h)
 
 // ======================= PROJECT OPTIONS =================================
 
@@ -29,7 +36,8 @@
 // (the inner corners face each other, like real eyes).
 #define MIRROR_EYES
 
-// Faster frame rate: send one eye to its screen while drawing the other.
+// GC9A01A only: faster frame rate (send one eye to its screen while drawing
+// the other). GC9B72 screens always send both eyes at once.
 #define USE_ASYNC_UPDATES
 
 // ---- Light squint (photoresistor) ----
@@ -84,10 +92,19 @@
 
 // =========================================================================
 
+#if defined(SCREEN_GC9A01A) && defined(SCREEN_GC9B72)
+#error "Pick only ONE screen type at the top of the sketch"
+#endif
+#if !defined(SCREEN_GC9A01A) && !defined(SCREEN_GC9B72)
+#error "Pick a screen type at the top of the sketch (SCREEN_GC9A01A or SCREEN_GC9B72)"
+#endif
+
 #include <SPI.h>
+#include <math.h>
+#ifdef SCREEN_GC9A01A
 #include <Adafruit_GFX.h>
 #include <GC9A01A_t3n.h>
-#include <math.h>
+#endif
 
 #ifdef USE_IMU
 #include <Wire.h>
@@ -99,20 +116,25 @@ typedef struct {
   int8_t  cs, dc, mosi, sck, rst, wink;
   uint8_t rotation, init_option;
 } eyeInfo_t;
-typedef GC9A01A_t3n displayType;
-#define DISPLAY_SIZE 240   // physical screen size (GC9A01A round TFT)
 
 #include "config.h"        // eye style, pins, blink/pupil settings
 
+#ifdef SCREEN_GC9A01A
+typedef GC9A01A_t3n displayType;
+#define DISPLAY_SIZE 240   // physical screen size (GC9A01A round TFT)
+#else
+#include "GC9B72_t4.h"     // GC9B72 driver (strip + DMA, no framebuffer)
+typedef GC9B72_t4 displayType;
+#define DISPLAY_SIZE 360   // physical screen size (GC9B72 round TFT)
+#endif
+
 // The eye artwork can be any size: SCREEN_WIDTH comes from the eye file
 // (128 for Adafruit's originals, 240 for the *_240 / large files). It's
-// scaled to the physical screen in drawEye().
+// scaled to the physical screen when drawing.
 #define ART_SIZE SCREEN_WIDTH
 #if (ART_SIZE > 254)
 #error "Eye artwork larger than 254 pixels isn't supported"
 #endif
-
-#define RGBColor(r, g, b) GC9A01A_t3n::Color565(r, g, b)
 
 // Blink state
 #define NOBLINK 0
@@ -122,6 +144,12 @@ typedef struct { uint8_t state; uint32_t duration, startTime; } eyeBlink;
 
 #define NUM_EYES (sizeof eyeInfo / sizeof eyeInfo[0])
 struct { displayType *display; eyeBlink blink; } eye[NUM_EYES];
+
+// What frame() hands to the drawing code for one eye
+typedef struct {
+  uint16_t scleraX, scleraY;   // gaze, as an offset into the sclera artwork
+  uint8_t  uT, lT;             // upper / lower eyelid thresholds
+} eyeRender_t;
 
 uint32_t startTime;
 
@@ -181,7 +209,23 @@ void updateSquint() {
   }
 #endif
 }
+
+#if (SQUINT_STYLE == 0)
+// Squint style 0: only a band across the middle of the eye stays visible
+static inline void squintBand(uint16_t &top, uint16_t &bottom) {
+  const uint16_t eyeSpan  = (EYE_ZOOM >= 100) ? DISPLAY_SIZE : DISPLAY_SIZE * EYE_ZOOM / 100;
+  const uint16_t openRows = eyeSpan * (1.0f - squintLevel * (100 - SQUINT_MIN_OPEN) / 100.0f);
+  top    = (DISPLAY_SIZE - openRows) / 2;
+  bottom = top + openRows;
+}
+#endif
 #endif // USE_SQUINT
+
+#ifdef SCREEN_GC9B72
+// Ping-pong strip buffers, two per eye (DTCM, not cached -> DMA-safe)
+#define NUM_STRIPS ((DISPLAY_SIZE + STRIP_LINES - 1) / STRIP_LINES)
+static uint16_t stripBuf[NUM_EYES][2][STRIP_LINES * DISPLAY_SIZE] __attribute__((aligned(32)));
+#endif
 
 // -------------------- setup ----------------------------------------------
 void setup(void) {
@@ -212,9 +256,11 @@ void setup(void) {
 
 #ifdef DISPLAY_BACKLIGHT
   pinMode(DISPLAY_BACKLIGHT, OUTPUT);
-  digitalWrite(DISPLAY_BACKLIGHT, LOW);
+  digitalWrite(DISPLAY_BACKLIGHT, LOW);   // off until the screens are set up
 #endif
 
+#ifdef SCREEN_GC9A01A
+  // ---- GC9A01A 240x240 ----
   for (e = 0; e < NUM_EYES; e++) {
     eye[e].display = new displayType(eyeInfo[e].cs, eyeInfo[e].dc, eyeInfo[e].rst,
                                      eyeInfo[e].mosi, eyeInfo[e].sck);
@@ -222,9 +268,6 @@ void setup(void) {
     if (eyeInfo[e].cs >= 0) { pinMode(eyeInfo[e].cs, OUTPUT); digitalWrite(eyeInfo[e].cs, HIGH); }
     if (eyeInfo[e].wink >= 0) pinMode(eyeInfo[e].wink, INPUT_PULLUP);
   }
-#if defined(BLINK_PIN) && (BLINK_PIN >= 0)
-  pinMode(BLINK_PIN, INPUT_PULLUP);
-#endif
 
 #if defined(DISPLAY_RESET) && (DISPLAY_RESET >= 0)
   pinMode(DISPLAY_RESET, OUTPUT);
@@ -243,72 +286,115 @@ void setup(void) {
   eye[0].display->sendCommand(GC9A01A_MADCTL, &mirrorTFT[eyeInfo[0].rotation & 3], 1);
 #endif
 
-#ifdef DISPLAY_BACKLIGHT
-  analogWrite(DISPLAY_BACKLIGHT, BACKLIGHT_MAX);
-#endif
   for (e = 0; e < NUM_EYES; e++) {
     if (!eye[e].display->useFrameBuffer(1)) Serial.printf("%d: Use Frame Buffer failed\n", e);
   }
 
+#else
+  // ---- GC9B72 360x360 ----
+  // Deselect every CS first so one panel can't hear another's init
+  for (e = 0; e < NUM_EYES; e++) { pinMode(eyeInfo[e].cs, OUTPUT); digitalWrite(eyeInfo[e].cs, HIGH); }
+
+#ifdef INVERT_COLORS
+  const bool invert = true;
+#else
+  const bool invert = false;
+#endif
+#ifdef COLOR_ORDER_BGR
+  const bool bgr = true;
+#else
+  const bool bgr = false;
+#endif
+#ifdef MIRROR_EYES
+  const bool mirrorFirst = true;
+#else
+  const bool mirrorFirst = false;
+#endif
+
+  for (e = 0; e < NUM_EYES; e++) {
+    Serial.printf("Init GC9B72 #%d (CS %d DC %d MOSI %d SCK %d RST %d)\n", e,
+                  eyeInfo[e].cs, eyeInfo[e].dc, eyeInfo[e].mosi, eyeInfo[e].sck, eyeInfo[e].rst);
+    eye[e].display = new displayType(eyeInfo[e].cs, eyeInfo[e].dc, eyeInfo[e].rst,
+                                     eyeInfo[e].mosi, eyeInfo[e].sck);
+    eye[e].blink.state = NOBLINK;
+    if (!eye[e].display->begin(GC9B72_SPI_FREQ, invert)) {
+      Serial.printf("  MOSI %d / SCK %d is not a hardware SPI pair!\n", eyeInfo[e].mosi, eyeInfo[e].sck);
+      while (1) delay(1000);
+    }
+    eye[e].display->setRotation(eyeInfo[e].rotation, mirrorFirst && (e == 0), bgr);  // mirror first display in X
+    eye[e].display->fillScreen(0x0000, stripBuf[e][0], STRIP_LINES);
+    if (eyeInfo[e].wink >= 0) pinMode(eyeInfo[e].wink, INPUT_PULLUP);
+  }
+#endif
+
+#if defined(BLINK_PIN) && (BLINK_PIN >= 0)
+  pinMode(BLINK_PIN, INPUT_PULLUP);
+#endif
+
+#ifdef DISPLAY_BACKLIGHT
+  digitalWrite(DISPLAY_BACKLIGHT, HIGH);
+#endif
+
   startTime = millis();
 }
 
-// -------------------- drawEye --------------------------------------------
-void drawEye(uint8_t e, uint16_t iScale, uint16_t scleraX, uint16_t scleraY, uint8_t uT, uint8_t lT) {
-  uint16_t p, a;
-  uint32_t d;
+// -------------------- drawing --------------------------------------------
 
-  // Iris math runs in artwork pixels, same as Adafruit's original
-  uint32_t irisThreshold = (ART_SIZE * (1023 - iScale) + 512) / 1024;
-  uint32_t irisScale     = irisThreshold ? (uint32_t)IRIS_MAP_HEIGHT * 65536 / irisThreshold : 0;
+// Color of one artwork pixel of an eye (same math as Adafruit's original)
+static inline uint16_t artPixel(uint8_t vy, uint8_t ux, int16_t sy, int16_t iy,
+                                const eyeRender_t &r, int16_t irisX0,
+                                uint32_t irisThreshold, uint32_t irisScale) {
+  if ((lower[vy][ux] <= r.lT) || (upper[vy][ux] <= r.uT)) return 0;   // eyelid
+  const int16_t sx = (int16_t)r.scleraX + ux;
+  const int16_t ix = irisX0 + ux;
+  if ((iy < 0) || (iy >= IRIS_HEIGHT) || (ix < 0) || (ix >= IRIS_WIDTH)) {
+    return sclera[sy][sx];
+  }
+  uint16_t p = polar[iy][ix];
+  uint32_t d = p & 0x7F;
+  if (d < irisThreshold) {
+    d = d * irisScale / 65536;
+    uint16_t a = (IRIS_MAP_WIDTH * (p >> 7)) / 512;
+    return iris[d][a];
+  }
+  return sclera[sy][sx];
+}
 
-  const int16_t irisX0 = (int16_t)scleraX - (int16_t)(SCLERA_WIDTH  - IRIS_WIDTH ) / 2;
-  const int16_t irisY0 = (int16_t)scleraY - (int16_t)(SCLERA_HEIGHT - IRIS_HEIGHT) / 2;
+// Iris size for this frame, in artwork pixels
+static inline void irisParams(uint16_t iScale, uint32_t &irisThreshold, uint32_t &irisScale) {
+  irisThreshold = (ART_SIZE * (1023 - iScale) + 512) / 1024;
+  irisScale     = irisThreshold ? (uint32_t)IRIS_MAP_HEIGHT * 65536 / irisThreshold : 0;
+}
 
+// Is screen row y blank (outside the zoomed eye, or squinted shut)?
+static inline bool blankRow(uint16_t y, uint16_t bandTop, uint16_t bandBottom) {
+  return (artLUT[y] == OFF_ART) || (y < bandTop) || (y >= bandBottom);
+}
+
+#ifdef SCREEN_GC9A01A
+// GC9A01A: draw one eye into its framebuffer, then send it
+void drawEye(uint8_t e, uint16_t iScale, const eyeRender_t &r) {
+  uint32_t irisThreshold, irisScale;
+  irisParams(iScale, irisThreshold, irisScale);
+  const int16_t irisX0 = (int16_t)r.scleraX - (int16_t)(SCLERA_WIDTH  - IRIS_WIDTH ) / 2;
+  const int16_t irisY0 = (int16_t)r.scleraY - (int16_t)(SCLERA_HEIGHT - IRIS_HEIGHT) / 2;
+
+  uint16_t bandTop = 0, bandBottom = DISPLAY_SIZE;
 #if defined(USE_SQUINT) && (SQUINT_STYLE == 0)
-  // Squint: only a band across the middle of the eye stays visible
-  const uint16_t eyeSpan    = (EYE_ZOOM >= 100) ? DISPLAY_SIZE : DISPLAY_SIZE * EYE_ZOOM / 100;
-  const uint16_t openRows   = eyeSpan * (1.0f - squintLevel * (100 - SQUINT_MIN_OPEN) / 100.0f);
-  const uint16_t bandTop    = (DISPLAY_SIZE - openRows) / 2;
-  const uint16_t bandBottom = bandTop + openRows;
+  squintBand(bandTop, bandBottom);
 #endif
 
   for (uint16_t y = 0; y < DISPLAY_SIZE; y++) {
-    const uint8_t vy = artLUT[y];
-    bool blankRow = (vy == OFF_ART);          // outside the eye (EYE_ZOOM < 100)
-#if defined(USE_SQUINT) && (SQUINT_STYLE == 0)
-    if (y < bandTop || y >= bandBottom) blankRow = true;   // squinted shut
-#endif
-    if (blankRow) {
+    if (blankRow(y, bandTop, bandBottom)) {
       for (uint16_t x = 0; x < DISPLAY_SIZE; x++) eye[e].display->drawPixel(x, y, 0);
       continue;
     }
-    const int16_t sy = (int16_t)scleraY + vy;
+    const uint8_t vy = artLUT[y];
+    const int16_t sy = (int16_t)r.scleraY + vy;
     const int16_t iy = irisY0 + vy;
-
     for (uint16_t x = 0; x < DISPLAY_SIZE; x++) {
       const uint8_t ux = artLUT[x];
-      if (ux == OFF_ART) {
-        p = 0;
-      } else if ((lower[vy][ux] <= lT) || (upper[vy][ux] <= uT)) {
-        p = 0;                                // eyelid
-      } else {
-        const int16_t sx = (int16_t)scleraX + ux;
-        const int16_t ix = irisX0 + ux;
-        if ((iy < 0) || (iy >= IRIS_HEIGHT) || (ix < 0) || (ix >= IRIS_WIDTH)) {
-          p = sclera[sy][sx];
-        } else {
-          p = polar[iy][ix];
-          d = p & 0x7F;
-          if (d < irisThreshold) {
-            d = d * irisScale / 65536;
-            a = (IRIS_MAP_WIDTH * (p >> 7)) / 512;
-            p = iris[d][a];
-          } else {
-            p = sclera[sy][sx];
-          }
-        }
-      }
+      const uint16_t p = (ux == OFF_ART) ? 0 : artPixel(vy, ux, sy, iy, r, irisX0, irisThreshold, irisScale);
       eye[e].display->drawPixel(x, y, p);
     }
   }
@@ -319,6 +405,61 @@ void drawEye(uint8_t e, uint16_t iScale, uint16_t scleraX, uint16_t scleraY, uin
   eye[e].display->updateScreen();
 #endif
 }
+
+#else
+// GC9B72: render a horizontal strip of one eye (big-endian RGB565 for SPI)
+static void renderStrip(const eyeRender_t &r, uint32_t irisThreshold, uint32_t irisScale,
+                        uint16_t bandTop, uint16_t bandBottom,
+                        uint16_t y0, uint16_t lines, uint16_t *buf) {
+  const int16_t irisX0 = (int16_t)r.scleraX - (int16_t)(SCLERA_WIDTH  - IRIS_WIDTH ) / 2;
+  const int16_t irisY0 = (int16_t)r.scleraY - (int16_t)(SCLERA_HEIGHT - IRIS_HEIGHT) / 2;
+
+  for (uint16_t y = y0; y < y0 + lines; y++) {
+    if (blankRow(y, bandTop, bandBottom)) {
+      for (uint16_t x = 0; x < DISPLAY_SIZE; x++) *buf++ = 0;
+      continue;
+    }
+    const uint8_t vy = artLUT[y];
+    const int16_t sy = (int16_t)r.scleraY + vy;
+    const int16_t iy = irisY0 + vy;
+
+    uint16_t lastUx = 0xFFFF;   // artwork pixels repeat across the row when
+    uint16_t lastPx = 0;        // scaled up, so reuse the last result
+    for (uint16_t x = 0; x < DISPLAY_SIZE; x++) {
+      const uint8_t ux = artLUT[x];
+      if (ux != lastUx) {
+        lastUx = ux;
+        const uint16_t p = (ux == OFF_ART) ? 0 : artPixel(vy, ux, sy, iy, r, irisX0, irisThreshold, irisScale);
+        lastPx = (p >> 8) | (p << 8);        // byte-swap for SPI
+      }
+      *buf++ = lastPx;
+    }
+  }
+}
+
+// GC9B72: draw every eye, interleaving strips so all SPI buses send at once
+static void drawEyes(uint16_t iScale, const eyeRender_t *r) {
+  uint32_t irisThreshold, irisScale;
+  irisParams(iScale, irisThreshold, irisScale);
+
+  uint16_t bandTop = 0, bandBottom = DISPLAY_SIZE;
+#if defined(USE_SQUINT) && (SQUINT_STYLE == 0)
+  squintBand(bandTop, bandBottom);
+#endif
+
+  for (uint8_t e = 0; e < NUM_EYES; e++) eye[e].display->beginFrame();
+  for (uint16_t s = 0; s < NUM_STRIPS; s++) {
+    const uint16_t y0    = s * STRIP_LINES;
+    const uint16_t lines = min((uint16_t)STRIP_LINES, (uint16_t)(DISPLAY_SIZE - y0));
+    for (uint8_t e = 0; e < NUM_EYES; e++) {
+      uint16_t *buf = stripBuf[e][s & 1];   // the other buffer may still be sending
+      renderStrip(r[e], irisThreshold, irisScale, bandTop, bandBottom, y0, lines, buf);
+      eye[e].display->pushStrip(buf, (size_t)lines * DISPLAY_SIZE * 2);
+    }
+  }
+  for (uint8_t e = 0; e < NUM_EYES; e++) eye[e].display->endFrame();
+}
+#endif
 
 // -------------------- animation ------------------------------------------
 const uint8_t ease[] PROGMEM = {
@@ -361,20 +502,114 @@ void autonomousGaze(uint32_t t, int16_t &eyeX, int16_t &eyeY) {
         eyeNewX = random(1024); eyeNewY = random(1024);
         dx = (eyeNewX * 2) - 1023; dy = (eyeNewY * 2) - 1023;
       } while ((dx * dx + dy * dy) > (1023 * 1023));
-      eyeMoveDuration = random(72000, 144000); eyeMoveStartTime = t; eyeInMotion = true;
+#ifdef SCREEN_GC9B72
+      // 360 frames take longer, so moves are a touch slower so they don't look like they teleport
+      eyeMoveDuration = random(90000, 180000);
+#else
+      eyeMoveDuration = random(72000, 144000);
+#endif
+      eyeMoveStartTime = t; eyeInMotion = true;
     }
   }
 }
 
+// Blink state, eyelids and gaze offset for one eye
+void computeEye(uint8_t e, uint32_t t, int16_t eyeX, int16_t eyeY, eyeRender_t &r) {
+  // ---- Blink / wink state for this eye ----
+  if (eye[e].blink.state) {
+    if ((t - eye[e].blink.startTime) >= eye[e].blink.duration) {
+      bool held = false;
+#if defined(BLINK_PIN) && (BLINK_PIN >= 0)
+      held = held || (digitalRead(BLINK_PIN) == LOW);
+#endif
+      if (eyeInfo[e].wink >= 0) held = held || (digitalRead(eyeInfo[e].wink) == LOW);
+      if ((eye[e].blink.state == ENBLINK) && held) {
+        // stay closed while the button is held
+      } else {
+        if (++eye[e].blink.state > DEBLINK) {
+          eye[e].blink.state = NOBLINK;
+        } else {
+          eye[e].blink.duration *= 2;
+          eye[e].blink.startTime = t;
+        }
+      }
+    }
+  } else {
+#if defined(BLINK_PIN) && (BLINK_PIN >= 0)
+    if (digitalRead(BLINK_PIN) == LOW) {
+      uint32_t blinkDuration = random(36000, 72000);
+      for (uint8_t i = 0; i < NUM_EYES; i++) if (eye[i].blink.state == NOBLINK) {
+        eye[i].blink.state = ENBLINK; eye[i].blink.startTime = t; eye[i].blink.duration = blinkDuration;
+      }
+    } else
+#endif
+    if ((eyeInfo[e].wink >= 0) && (digitalRead(eyeInfo[e].wink) == LOW)) {
+      eye[e].blink.state = ENBLINK;
+      eye[e].blink.startTime = t;
+      eye[e].blink.duration  = random(45000, 90000);
+    }
+  }
+
+  // ---- Map gaze to artwork pixels ----
+  int16_t eyeXpx = map(eyeX, 0, 1023, 0, SCLERA_WIDTH  - ART_SIZE);
+  int16_t eyeYpx = map(eyeY, 0, 1023, 0, SCLERA_HEIGHT - ART_SIZE);
+#ifdef MIRROR_EYES
+  if (e == 1) eyeXpx = (SCLERA_WIDTH - ART_SIZE) - eyeXpx;
+#endif
+  if (NUM_EYES > 1) eyeXpx += 4;   // eyes very slightly crossed, like they're focused nearby
+  if (eyeXpx > (SCLERA_WIDTH - ART_SIZE)) eyeXpx = (SCLERA_WIDTH - ART_SIZE);
+
+  // ---- Eyelids: upper lid follows the pupil, then blink on top ----
+  static uint16_t uThreshold = ART_SIZE; uint16_t lThreshold, n;
+#ifdef TRACKING
+  int16_t sampleX = SCLERA_WIDTH  / 2 - (eyeXpx / 2);
+  int16_t sampleY = SCLERA_HEIGHT / 2 - (eyeYpx + IRIS_HEIGHT / 4);
+  if (sampleY < 0) n = 0;
+  else             n = (upper[sampleY][sampleX] + upper[sampleY][SCREEN_WIDTH - 1 - sampleX]) / 2;
+  uThreshold = (uThreshold * 3 + n) / 4; lThreshold = 254 - uThreshold;
+#else
+  uThreshold = lThreshold = 0;
+#endif
+
+  if (eye[e].blink.state) {
+    uint32_t s = (t - eye[e].blink.startTime);
+    if (s >= eye[e].blink.duration) s = 255; else s = 255 * s / eye[e].blink.duration;
+    s = (eye[e].blink.state == DEBLINK) ? 1 + s : 256 - s;
+    n = (uThreshold * s + 254 * (257 - s)) / 256;
+    lThreshold = (lThreshold * s + 254 * (257 - s)) / 256;
+  } else {
+    n = uThreshold;
+  }
+
+#if defined(USE_SQUINT) && (SQUINT_STYLE == 1)
+  // Squint: push both eyelids partway closed
+  {
+    // 0.55 keeps a full squint from turning into a closed blink
+    // (about 0.4 of the way closed at the default SQUINT_MIN_OPEN of 25)
+    const float k = squintLevel * (100 - SQUINT_MIN_OPEN) / 100.0f * 0.55f;
+    n          += (uint16_t)((254 - n) * k);
+    lThreshold += (uint16_t)((254 - lThreshold) * k);
+  }
+#endif
+
+  r.scleraX = eyeXpx;
+  r.scleraY = eyeYpx;
+  r.uT      = n;
+  r.lT      = lThreshold;
+}
+
 void frame(uint16_t iScale) {
   static uint32_t frames   = 0;
-  static uint8_t  eyeIndex = 0;
   int16_t         eyeX = 512, eyeY = 512;
 
+#ifdef SCREEN_GC9A01A
+  // GC9A01A: one eye per call, alternating
+  static uint8_t  eyeIndex = 0;
   if (++eyeIndex >= NUM_EYES) eyeIndex = 0;
 #if defined(USE_ASYNC_UPDATES)
   elapsedMillis emWait = 0;
   while (eye[eyeIndex].display->asyncUpdateActive() && (emWait < 1000)) ;
+#endif
 #endif
 
   uint32_t t = micros();
@@ -425,7 +660,7 @@ void frame(uint16_t iScale) {
   eyeY = 512 + (int16_t)((eyeY - 512) * (1.0f - squintLevel));
 #endif
 
-  // ---- Blinking ----
+  // ---- Start a blink on both eyes now and then ----
 #ifdef AUTOBLINK
   if ((t - timeOfLastBlink) >= timeToNextBlink) {
     timeOfLastBlink = t;
@@ -439,82 +674,16 @@ void frame(uint16_t iScale) {
   }
 #endif
 
-  if (eye[eyeIndex].blink.state) {
-    if ((t - eye[eyeIndex].blink.startTime) >= eye[eyeIndex].blink.duration) {
-      bool held = false;
-#if defined(BLINK_PIN) && (BLINK_PIN >= 0)
-      held = held || (digitalRead(BLINK_PIN) == LOW);
-#endif
-      if (eyeInfo[eyeIndex].wink >= 0) held = held || (digitalRead(eyeInfo[eyeIndex].wink) == LOW);
-      if ((eye[eyeIndex].blink.state == ENBLINK) && held) {
-        // stay closed while the button is held
-      } else {
-        if (++eye[eyeIndex].blink.state > DEBLINK) {
-          eye[eyeIndex].blink.state = NOBLINK;
-        } else {
-          eye[eyeIndex].blink.duration *= 2;
-          eye[eyeIndex].blink.startTime = t;
-        }
-      }
-    }
-  } else {
-#if defined(BLINK_PIN) && (BLINK_PIN >= 0)
-    if (digitalRead(BLINK_PIN) == LOW) {
-      uint32_t blinkDuration = random(36000, 72000);
-      for (uint8_t e = 0; e < NUM_EYES; e++) if (eye[e].blink.state == NOBLINK) {
-        eye[e].blink.state = ENBLINK; eye[e].blink.startTime = t; eye[e].blink.duration = blinkDuration;
-      }
-    } else
-#endif
-    if ((eyeInfo[eyeIndex].wink >= 0) && (digitalRead(eyeInfo[eyeIndex].wink) == LOW)) {
-      eye[eyeIndex].blink.state = ENBLINK;
-      eye[eyeIndex].blink.startTime = t;
-      eye[eyeIndex].blink.duration  = random(45000, 90000);
-    }
-  }
-
-  // ---- Map gaze to artwork pixels and render ----
-  int16_t eyeXpx = map(eyeX, 0, 1023, 0, SCLERA_WIDTH  - ART_SIZE);
-  int16_t eyeYpx = map(eyeY, 0, 1023, 0, SCLERA_HEIGHT - ART_SIZE);
-#ifdef MIRROR_EYES
-  if (eyeIndex == 1) eyeXpx = (SCLERA_WIDTH - ART_SIZE) - eyeXpx;
-#endif
-  if (NUM_EYES > 1) eyeXpx += 4;   // eyes very slightly crossed, like they're focused nearby
-  if (eyeXpx > (SCLERA_WIDTH - ART_SIZE)) eyeXpx = (SCLERA_WIDTH - ART_SIZE);
-
-  static uint16_t uThreshold = ART_SIZE; uint16_t lThreshold, n;
-#ifdef TRACKING
-  int16_t sampleX = SCLERA_WIDTH  / 2 - (eyeXpx / 2);
-  int16_t sampleY = SCLERA_HEIGHT / 2 - (eyeYpx + IRIS_HEIGHT / 4);
-  if (sampleY < 0) n = 0;
-  else             n = (upper[sampleY][sampleX] + upper[sampleY][SCREEN_WIDTH - 1 - sampleX]) / 2;
-  uThreshold = (uThreshold * 3 + n) / 4; lThreshold = 254 - uThreshold;
+  // ---- Draw ----
+#ifdef SCREEN_GC9A01A
+  eyeRender_t r;
+  computeEye(eyeIndex, t, eyeX, eyeY, r);
+  drawEye(eyeIndex, iScale, r);
 #else
-  uThreshold = lThreshold = 0;
+  eyeRender_t r[NUM_EYES];
+  for (uint8_t e = 0; e < NUM_EYES; e++) computeEye(e, t, eyeX, eyeY, r[e]);
+  drawEyes(iScale, r);
 #endif
-
-  if (eye[eyeIndex].blink.state) {
-    uint32_t s = (t - eye[eyeIndex].blink.startTime);
-    if (s >= eye[eyeIndex].blink.duration) s = 255; else s = 255 * s / eye[eyeIndex].blink.duration;
-    s = (eye[eyeIndex].blink.state == DEBLINK) ? 1 + s : 256 - s;
-    n = (uThreshold * s + 254 * (257 - s)) / 256;
-    lThreshold = (lThreshold * s + 254 * (257 - s)) / 256;
-  } else {
-    n = uThreshold;
-  }
-
-#if defined(USE_SQUINT) && (SQUINT_STYLE == 1)
-  // Squint: push both eyelids partway closed
-  {
-    // 0.55 keeps a full squint from turning into a closed blink
-    // (about 0.4 of the way closed at the default SQUINT_MIN_OPEN of 25)
-    const float k = squintLevel * (100 - SQUINT_MIN_OPEN) / 100.0f * 0.55f;
-    n          += (uint16_t)((254 - n) * k);
-    lThreshold += (uint16_t)((254 - lThreshold) * k);
-  }
-#endif
-
-  drawEye(eyeIndex, iScale, eyeXpx, eyeYpx, n, lThreshold);
 }
 
 // AUTONOMOUS IRIS (if no LIGHT_PIN) ---------------------------------------

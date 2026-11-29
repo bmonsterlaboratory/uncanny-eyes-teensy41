@@ -29,12 +29,35 @@
 //#include "graphics/naugaEye.h"        // Nauga googly eye (DISABLE TRACKING) -OR-
 //#include "graphics/doeEye.h"          // Cartoon deer eye (DISABLE TRACKING)
 
-// DISPLAY HARDWARE SETTINGS (screen type & connections) -------------------
+// DISPLAY HARDWARE SETTINGS (connections) ---------------------------------
+// The screen TYPE is picked at the top of the .ino.
 
-#define SPI_FREQ 48000000    // TFT SPI speed
+// ---- Only for GC9B72 (360x360) screens -- ignored for GC9A01A ----
+// Tip: use a 240 eye above on these screens; 128 eyes look blocky at 360.
 
+// SPI clock. Drop to 30000000 or 20000000 if you get speckles or a garbled
+// image (long jumpers / breadboard). Higher = more frames per second.
+#define GC9B72_SPI_FREQ 40000000
+
+// Send both eyes at the same time with DMA (each eye on its own SPI bus).
+// Comment out for plain blocking SPI (about half the frame rate).
+#define USE_SPI_DMA
+
+// Lines per drawing strip. 20 -> 18 strips per frame, ~57 KB RAM total.
+// Should divide 360 evenly (12, 18, 20, 24, 30, 36, 40, 45).
+#define STRIP_LINES 20
+
+//#define INVERT_COLORS     // uncomment if colors come out as a photo negative
+//#define COLOR_ORDER_BGR   // uncomment if red and blue are swapped
+
+// Backlight: the GC9B72 module's BL pad must be HIGH or the screen stays
+// black. Either tie BL to 3.3V, or put both BL pads on a pin here.
+//#define DISPLAY_BACKLIGHT  4
+
+// ---- Pins (both screen types) ----
 // One line per eye: pins for that eye's screen, a wink button pin (-1 if
-// none), screen rotation (0-3) and an init option.
+// none), screen rotation (0-3) and an init option (unused).
+// Each eye is on its own SPI bus (required for GC9B72).
 
 eyeInfo_t eyeInfo[] = {
   //CS  DC MOSI SCK RST WINK ROT INIT
