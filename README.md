@@ -13,6 +13,7 @@ Part of the **Bmonster Laboratory** builds.
 - **Any eye works on the 240 screens.** Sharp 240x240 eyes, or any of Adafruit's 128x128 originals scaled up to fill the screen.
 - **Eye zoom.** Make the eye smaller or bigger on the screen with one number.
 - **Recenter button** (IMU): press to make the current tilt "straight ahead".
+- **Light squint.** Shine a flashlight at a photoresistor and the eyes squint, hold it for a few seconds after the light's gone, then open back up.
 - Joystick, light sensor (pupils react to light), blink and wink buttons, auto-blink, eyelids that follow the pupil.
 
 ## Hardware
@@ -23,6 +24,7 @@ Part of the **Bmonster Laboratory** builds.
 | 2x GC9A01A 1.28" round TFT (240x240) | One per eye, on separate SPI buses |
 | MPU6050 / GY-521 (optional) | I2C (Wire), steers the eyes |
 | Push button (optional) | Recenter the IMU gaze |
+| Photoresistor + 10K resistor (optional) | Light squint |
 
 ### Wiring (Teensy 4.1)
 
@@ -37,7 +39,8 @@ Part of the **Bmonster Laboratory** builds.
 
 - MPU6050: SDA -> 18, SCL -> 19, VCC -> 3.3V, GND -> GND.
 - Recenter button: pin 7 -> button -> GND.
-- Joystick (optional): X -> A0, Y -> A1.
+- Photoresistor (light squint): 3.3V -> photoresistor -> A0 (pin 14), and a 10K resistor from A0 -> GND.
+- Joystick (optional): X -> A0, Y -> A1. If you also use the light squint, move the joystick or `SQUINT_PIN` to a different pin. The sketch won't compile with both on the same pin, so it tells you.
 
 Display pins are set in `eyeInfo[]` in `config.h`.
 
@@ -72,6 +75,27 @@ Open the Serial Monitor at 115200 to see whether the IMU was found and the frame
 | `OUT_SMOOTH` | Higher = snappier eye movement. |
 | `MOUNT_YAW_QUADRANT` | Rotate the IMU axes (0, 1, 2, 3 = 0, 90 CCW, 180, 90 CW) to match how the board is mounted. |
 | `ROLL_SIGN` / `PITCH_SIGN` | Set to `-1` to flip an axis. |
+
+#### Light squint
+
+![Light squint](docs/squint.png)
+
+Turn on `USE_SQUINT` once a photoresistor is wired (with nothing connected the pin floats and the eyes would squint at random).
+
+| Setting | What it does |
+|---|---|
+| `USE_SQUINT` | Turns the light squint on. |
+| `SQUINT_PIN` | Photoresistor pin. Default `A0` (pin 14). |
+| `SQUINT_PIN_FLIP` | Turn on if the reading goes *down* when you shine a light (photoresistor and resistor swapped). |
+| `SQUINT_LIGHT_START` | Light reading where squinting starts. Default 375. |
+| `SQUINT_LIGHT_FULL` | Reading for a full squint. Default 600. |
+| `SQUINT_MIN_OPEN` | How open the eye stays at full squint, in percent. Lower = tighter squint. |
+| `SQUINT_CLOSE_SPEED` / `SQUINT_OPEN_SPEED` | Smaller = faster squint / faster opening. |
+| `SQUINT_HOLD_MS` | Keeps squinting this long after the light goes away. Default 3000 (3 s). |
+| `SQUINT_STYLE` | `0` = straight top and bottom edges. `1` = eyelids come down (heavy-lidded look). |
+| `SQUINT_DEBUG` | Prints the light reading once a second in the Serial Monitor. Use it to set the start/full numbers for your room and flashlight. |
+
+While squinting, the eyes stop looking up or down and stay level. Set `LIGHT_PIN` in `config.h` to the same pin if you also want the pupils to shrink in bright light.
 
 ### `config.h`
 
@@ -145,6 +169,7 @@ The owl's source images aren't in Adafruit's repo, so it can't be rebuilt at 240
 - **Eyes move the wrong way when tilted**: change `MOUNT_YAW_QUADRANT` first, then `ROLL_SIGN` / `PITCH_SIGN`.
 - **Eyes don't look straight ahead at rest**: press the recenter button, or turn on `IMU_RECENTER_AT_START`.
 - **One eye is mirrored wrong or the eyes look in opposite directions**: try turning `MIRROR_EYES` off.
+- **Eyes squint at random / never squint**: check the photoresistor wiring and watch the `SQUINT light=` readings in the Serial Monitor. Set `SQUINT_LIGHT_START` a bit above your normal room reading. A reading stuck at 0 means it's not connected.
 - **Arduino IDE won't open the sketch**: the folder name must match the `.ino` name.
 
 ## Files
@@ -159,9 +184,10 @@ tools/
   eyegen.py                      makes 240x240 eye files from Adafruit's source images
 docs/
   eyes-240.png                   preview of the 240 eyes
+  squint.png                     light squint, step by step
 ```
 
 ## Credits
 
 Based on Adafruit's **Uncanny Eyes** by Phil Burgess (Adafruit Industries, MIT license), and the eye graphics that come with it.
-Display driver by KurtE (`GC9A01A_t3n`). IMU gaze control, eye scaling/zoom and Teensy 4.1 / dual GC9A01A port by Bmonster Laboratory.
+Display driver by KurtE (`GC9A01A_t3n`). IMU gaze control, light squint, eye scaling/zoom and Teensy 4.1 / dual GC9A01A port by Bmonster Laboratory.
