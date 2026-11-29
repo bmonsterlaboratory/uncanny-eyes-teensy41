@@ -1,9 +1,19 @@
 # Uncanny Eyes for Teensy 4.1 + dual GC9A01A round displays
 
 Animated "uncanny eyes" on two 1.28" 240x240 GC9A01A round TFTs, driven by a Teensy 4.1.
-An MPU6050 (GY-521) IMU steers the gaze, so the eyes look the way you tilt them.
+An optional MPU6050 (GY-521) IMU steers the gaze, so the eyes look the way you tilt them. No IMU? The eyes wander on their own, or follow a joystick.
 
 Part of the **Bmonster Laboratory** builds.
+
+![240x240 eyes](docs/eyes-240.png)
+
+## Features
+
+- **With or without a gyro.** One sketch for both. If `USE_IMU` is on but no MPU6050 is plugged in, the eyes move on their own instead of freezing.
+- **Any eye works on the 240 screens.** Sharp 240x240 eyes, or any of Adafruit's 128x128 originals scaled up to fill the screen.
+- **Eye zoom.** Make the eye smaller or bigger on the screen with one number.
+- **Recenter button** (IMU): press to make the current tilt "straight ahead".
+- Joystick, light sensor (pupils react to light), blink and wink buttons, auto-blink, eyelids that follow the pupil.
 
 ## Hardware
 
@@ -11,7 +21,8 @@ Part of the **Bmonster Laboratory** builds.
 |---|---|
 | Teensy 4.1 | Main board |
 | 2x GC9A01A 1.28" round TFT (240x240) | One per eye, on separate SPI buses |
-| MPU6050 / GY-521 | I2C (Wire), steers the eyes |
+| MPU6050 / GY-521 (optional) | I2C (Wire), steers the eyes |
+| Push button (optional) | Recenter the IMU gaze |
 
 ### Wiring (Teensy 4.1)
 
@@ -24,9 +35,11 @@ Part of the **Bmonster Laboratory** builds.
 | RST  | 3  | 8  |
 | VCC / GND | 3.3V / GND | 3.3V / GND |
 
-MPU6050: SDA -> 18, SCL -> 19, VCC -> 3.3V, GND -> GND.
+- MPU6050: SDA -> 18, SCL -> 19, VCC -> 3.3V, GND -> GND.
+- Recenter button: pin 7 -> button -> GND.
+- Joystick (optional): X -> A0, Y -> A1.
 
-Pins are set in `eyeInfo[]` in `config.h`.
+Display pins are set in `eyeInfo[]` in `config.h`.
 
 ## Software
 
@@ -34,55 +47,77 @@ Pins are set in `eyeInfo[]` in `config.h`.
 2. Libraries:
    - `GC9A01A_t3n` (KurtE's Teensy GC9A01A driver)
    - `Adafruit_GFX`
-   - `MPU6050_tockn`
+   - `MPU6050_tockn` (only needed with `USE_IMU` on)
 3. Open `uncannyEyes_GC9A01A/uncannyEyes_GC9A01A.ino`.
 4. **Tools -> Board -> Teensy 4.1**, then **Tools -> Optimize -> Fastest**.
 5. Upload.
 
 The folder and the `.ino` must keep the same name (`uncannyEyes_GC9A01A`) or the Arduino IDE won't open it.
 
+Open the Serial Monitor at 115200 to see whether the IMU was found and the frame rate.
+
 ## Settings
 
-Options at the top of `uncannyEyes_GC9A01A.ino`:
+### Top of `uncannyEyes_GC9A01A.ino`
 
-- `USE_IMU`: comment out to let the eyes wander on their own.
-- `FULL_SCALE_DEG`: tilt needed for full eye travel. Smaller = more responsive.
-- `OUT_SMOOTH`: higher = snappier eye movement.
-- `MOUNT_YAW_QUADRANT`: rotate the IMU axes (0, 1, 2, 3 = 0, 90 CCW, 180, 90 CW) to match how the board is mounted.
-- `ROLL_SIGN` / `PITCH_SIGN`: set to `-1` to flip an axis.
+| Setting | What it does |
+|---|---|
+| `USE_IMU` | On: the MPU6050 steers the eyes (falls back to wandering if none is found). Comment it out for a no-gyro build. Then the `MPU6050_tockn` library isn't needed. |
+| `EYE_ZOOM` | Eye size on screen, in percent. `100` fills the screen, `70` is smaller with a black border, `125` zooms in. |
+| `MIRROR_EYES` | Makes the two eyes left/right mirror images (inner corners face each other). Comment out to show the same image on both. |
+| `USE_ASYNC_UPDATES` | Faster frame rate. Leave on. |
+| `RECENTER_PIN` | IMU only. Button on this pin (to GND) makes the current tilt "straight ahead". Default pin 7. |
+| `IMU_RECENTER_AT_START` | IMU only. Whatever angle it's at on power-up becomes straight ahead. Good if the IMU is mounted crooked. |
+| `FULL_SCALE_DEG` | Tilt needed for full eye travel. Smaller = more responsive. |
+| `OUT_SMOOTH` | Higher = snappier eye movement. |
+| `MOUNT_YAW_QUADRANT` | Rotate the IMU axes (0, 1, 2, 3 = 0, 90 CCW, 180, 90 CW) to match how the board is mounted. |
+| `ROLL_SIGN` / `PITCH_SIGN` | Set to `-1` to flip an axis. |
 
-In `config.h`:
+### `config.h`
 
-- `AUTOBLINK`, `TRACKING` (eyelids follow the pupil), and the `IRIS_MIN` / `IRIS_MAX` pupil range.
+| Setting | What it does |
+|---|---|
+| Eye style | Which eye to show (see below). |
+| `SYMMETRICAL_EYELID` | Simple football-shaped eyelids. Comment out for distinct left/right eyes. |
+| `JOYSTICK_X_PIN` / `JOYSTICK_Y_PIN` | Steer the eyes by hand (used when there's no IMU). |
+| `TRACKING` | Upper eyelid follows the pupil. Turn off for owl, nauga and doe. |
+| `AUTOBLINK` | Eyes blink on their own. |
+| `BLINK_PIN` | Button that blinks both eyes. Don't put it on pin 7 if you use the recenter button. |
+| `LIGHT_PIN` | Photocell or pot to control pupil size. Without it, the pupils change on their own. |
 
 ## Changing eyes
 
-![240x240 eyes](docs/eyes-240.png)
+The `graphics` folder holds the eye designs. Each file is a full set of image tables (white of the eye, iris, eyelid shapes, pupil map). The sketch uses one at a time, and **every one of them works** on the 240 screens:
 
-The `graphics` folder holds the eye designs. Each file is a full set of image tables (white of the eye, iris, eyelid shapes, pupil map). The sketch uses one at a time.
+| File | Size | Eye |
+|---|---|---|
+| `default_large.h` | 240 | Human hazel eye (default) |
+| `dragonEye_240.h` | 240 | Fiery dragon/demon eye with a slit pupil |
+| `catEye_240.h` | 240 | Cartoon cat, flat yellow with a slit pupil |
+| `defaultEye.h` | 128 | Human hazel eye |
+| `dragonEye.h` | 128 | Dragon |
+| `noScleraEye.h` | 128 | Big iris, no white |
+| `goatEye.h` | 128 | Goat / Krampus, horizontal pupil |
+| `newtEye.h` | 128 | Newt |
+| `terminatorEye.h` | 128 | Terminator |
+| `catEye.h` | 128 | Cartoon cat |
+| `owlEye.h` | 128 | Owl (turn off `TRACKING`) |
+| `naugaEye.h` | 128 | Nauga googly eye (turn off `TRACKING`) |
+| `doeEye.h` | 128 | Cartoon deer (turn off `TRACKING`) |
 
-**Eyes made for these 240x240 screens:**
+240 eyes are full resolution. 128 eyes are scaled up automatically to fill the screen, so they look a bit softer.
 
-| File | Eye |
-|---|---|
-| `default_large.h` | Human hazel eye (default) |
-| `dragonEye_240.h` | Fiery dragon/demon eye with a slit pupil |
-| `catEye_240.h` | Cartoon cat, flat yellow with a slit pupil |
-
-To switch, open `config.h`, find the `DISPLAY_SIZE == 240` block, put `//` in front of the eye that's on now, and remove `//` from the one you want. Only one can be on at a time. Then upload again.
+To switch, open `config.h`, put `//` in front of the eye that's on now, and remove `//` from the one you want. Only one can be on at a time. Then upload again.
 
 ```cpp
-#if( DISPLAY_SIZE == 240 )
 //#include "graphics/default_large.h"   // Human-ish hazel eye -OR-
 #include "graphics/dragonEye_240.h"     // Slit pupil fiery dragon/demon eye -OR-
-//#include "graphics/catEye_240.h"      // Cartoonish cat (flat "2D" colors)
+//#include "graphics/catEye_240.h"      // Cartoonish cat (flat "2D" colors) -OR-
 ```
 
-Each eye file sets its own `IRIS_MIN` / `IRIS_MAX`, so the pupil range adjusts by itself.
+Each eye file sets its own pupil range (`IRIS_MIN` / `IRIS_MAX`), so you don't have to change anything else.
 
-**The other files** (`defaultEye.h`, `goatEye.h`, `newtEye.h`, `noScleraEye.h`, `terminatorEye.h`, `owlEye.h`, `naugaEye.h`, `doeEye.h`) are Adafruit's original **128x128** eyes. They will **not** draw correctly with `DISPLAY_SIZE 240`. To use one, make a 240 version first (below).
-
-### Making more 240x240 eyes
+### Making more sharp 240x240 eyes
 
 `tools/eyegen.py` builds a 240 version of any Adafruit eye from its source images. It does the same job as Adafruit's `tablegen.py`, but scales everything from 128 to 240 (1.875x).
 
@@ -100,18 +135,24 @@ Each eye file sets its own `IRIS_MIN` / `IRIS_MAX`, so the pupil range adjusts b
 
    The last number (`80`) is the iris diameter, copied from `IRIS_WIDTH` in the 128 file. Eyes that come with a `pupilMap.png` (dragon, goat, cat) don't need it.
 
-5. Add a line for it in the `DISPLAY_SIZE == 240` block of `config.h`.
+5. Add a line for it in the eye list in `config.h`.
 
-Notes:
-- Owl, nauga and doe were designed with eyelid tracking off. Comment out `#define TRACKING` in `config.h` for those.
-- The owl's source images aren't in Adafruit's repo, so it can't be rebuilt at 240 this way.
+The owl's source images aren't in Adafruit's repo, so it can't be rebuilt at 240 this way (the 128 version still works, scaled up).
+
+## Troubleshooting
+
+- **Serial Monitor says "no MPU6050 found"**: check SDA/SCL (18/19), 3.3V and GND. The eyes keep running on their own meanwhile.
+- **Eyes move the wrong way when tilted**: change `MOUNT_YAW_QUADRANT` first, then `ROLL_SIGN` / `PITCH_SIGN`.
+- **Eyes don't look straight ahead at rest**: press the recenter button, or turn on `IMU_RECENTER_AT_START`.
+- **One eye is mirrored wrong or the eyes look in opposite directions**: try turning `MIRROR_EYES` off.
+- **Arduino IDE won't open the sketch**: the folder name must match the `.ino` name.
 
 ## Files
 
 ```
 uncannyEyes_GC9A01A/
-  uncannyEyes_GC9A01A.ino        main sketch
-  config.h                       pins, eye style, blink/iris options
+  uncannyEyes_GC9A01A.ino        main sketch + options
+  config.h                       eye style, pins, blink/pupil/joystick/light settings
   imu_mpu6050_tockn_teensy41.h   MPU6050 gaze driver
   graphics/                      eye image tables (one eye used at a time)
 tools/
@@ -122,5 +163,5 @@ docs/
 
 ## Credits
 
-Based on Adafruit's **Uncanny Eyes** by Phil Burgess (Adafruit Industries), and the eye graphics that come with it.
-Display driver by KurtE (`GC9A01A_t3n`). IMU gaze control and Teensy 4.1 / dual GC9A01A port by Bmonster Laboratory.
+Based on Adafruit's **Uncanny Eyes** by Phil Burgess (Adafruit Industries, MIT license), and the eye graphics that come with it.
+Display driver by KurtE (`GC9A01A_t3n`). IMU gaze control, eye scaling/zoom and Teensy 4.1 / dual GC9A01A port by Bmonster Laboratory.
