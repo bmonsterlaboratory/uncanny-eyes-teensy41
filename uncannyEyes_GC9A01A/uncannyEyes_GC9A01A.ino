@@ -1,12 +1,49 @@
-// ------------ Project options ------------
-#define USE_ASYNC_UPDATES
-// #define DEBUG_ST7789
-// #define DEBUG_MEMORY
-#define BUTTON_ISR 7
+//--------------------------------------------------------------------------
+// Uncanny Eyes -- Teensy 4.1 + two GC9A01A 240x240 round displays
+// Bmonster Laboratory build: MPU6050 gaze control, any-size eye artwork,
+// on-screen eye zoom.
+//
+// Based on Adafruit's Uncanny Eyes, written by Phil Burgess / Paint Your
+// Dragon for Adafruit Industries (MIT license). Please support Adafruit and
+// open-source hardware by purchasing products from Adafruit!
+//
+// Settings are at the top of this file and in config.h (eye style, pins,
+// blink, pupil, joystick, light sensor).
+//--------------------------------------------------------------------------
+
+// ======================= PROJECT OPTIONS =================================
+
+// EYE MOTION -- what steers the eyes:
+//   USE_IMU defined    -> the MPU6050 (GY-521) steers the gaze. If no IMU is
+//                         found at power-up, the eyes wander on their own.
+//   USE_IMU commented  -> no gyro needed (or installed). Eyes wander on their
+//                         own, or follow a joystick if JOYSTICK_X_PIN and
+//                         JOYSTICK_Y_PIN are set in config.h.
 #define USE_IMU
 
-// ---- IMU tuning (override BEFORE including the IMU header) ----
-#define FULL_SCALE_DEG       22.0f   // smaller = more responsive
+// EYE SIZE ON SCREEN, in percent. 100 = the eye fills the screen.
+// Lower shrinks it (black border around it), higher zooms in.
+#define EYE_ZOOM 100
+
+// Mirror the two eyes so they're left/right images of each other
+// (the inner corners face each other, like real eyes).
+#define MIRROR_EYES
+
+// Faster frame rate: send one eye to its screen while drawing the other.
+#define USE_ASYNC_UPDATES
+
+// ---- IMU options (only used with USE_IMU) ----
+
+// Recenter button: press to make the current tilt "looking straight ahead".
+// Wire a button from this pin to GND. Harmless if nothing is connected.
+#define RECENTER_PIN 7
+
+// Make whatever angle the IMU is at power-up the straight-ahead position
+// (handy if the IMU is mounted at an angle). Keep it still while it starts.
+// #define IMU_RECENTER_AT_START
+
+// IMU tuning
+#define FULL_SCALE_DEG       22.0f   // tilt for full eye travel; smaller = more responsive
 #define OUT_SMOOTH           0.25f   // higher = snappier
 #define IMU_FILTER_ALPHA     0.98f   // base gyro weight
 
@@ -27,22 +64,35 @@
 #define DYNAMIC_ALPHA_STILL    0.96f
 #define OUTPUT_DEADBAND        1
 
-// ------------ Libraries ------------
+// =========================================================================
+
 #include <SPI.h>
 #include <Adafruit_GFX.h>
 #include <GC9A01A_t3n.h>
-#include <Wire.h>
 #include <math.h>
 
-// Use the IMU header tab
-#include "imu_mpu6050_tockn_teensy41.h"
+#ifdef USE_IMU
+#include <Wire.h>
+#include "imu_mpu6050_tockn_teensy41.h"   // needs the MPU6050_tockn library
+#endif
 
 // ------------ Display & config scaffold ------------
-typedef struct { int8_t cs, dc, mosi, sck, rst, wink; uint8_t rotation, init_option; } eyeInfo_t;
+typedef struct {
+  int8_t  cs, dc, mosi, sck, rst, wink;
+  uint8_t rotation, init_option;
+} eyeInfo_t;
 typedef GC9A01A_t3n displayType;
-#define DISPLAY_SIZE 240
+#define DISPLAY_SIZE 240   // physical screen size (GC9A01A round TFT)
 
-#include "config.h"
+#include "config.h"        // eye style, pins, blink/pupil settings
+
+// The eye artwork can be any size: SCREEN_WIDTH comes from the eye file
+// (128 for Adafruit's originals, 240 for the *_240 / large files). It's
+// scaled to the physical screen in drawEye().
+#define ART_SIZE SCREEN_WIDTH
+#if (ART_SIZE > 254)
+#error "Eye artwork larger than 254 pixels isn't supported"
+#endif
 
 #define RGBColor(r, g, b) GC9A01A_t3n::Color565(r, g, b)
 
@@ -57,6 +107,19 @@ struct { displayType *display; eyeBlink blink; } eye[NUM_EYES];
 
 uint32_t startTime;
 
+// Screen pixel -> artwork pixel lookup (same for X and Y). OFF_ART marks
+// screen pixels outside the eye when EYE_ZOOM is under 100.
+#define OFF_ART 0xFF
+static uint8_t artLUT[DISPLAY_SIZE];
+
+void buildScaleLUT() {
+  const float scale = (float)ART_SIZE / (float)DISPLAY_SIZE * 100.0f / (float)EYE_ZOOM;
+  for (int i = 0; i < DISPLAY_SIZE; i++) {
+    int v = (int)floorf(ART_SIZE / 2.0f + (i + 0.5f - DISPLAY_SIZE / 2.0f) * scale);
+    artLUT[i] = (v < 0 || v >= ART_SIZE) ? OFF_ART : (uint8_t)v;
+  }
+}
+
 // -------------------- setup ----------------------------------------------
 void setup(void) {
   uint8_t e;
@@ -67,7 +130,22 @@ void setup(void) {
 
   randomSeed(analogRead(A3));
 
-  initIMU();   // IMU init from header
+#ifdef USE_IMU
+  initIMU();   // finds the MPU6050; if it's missing the eyes move on their own
+#if defined(RECENTER_PIN) && (RECENTER_PIN >= 0)
+  pinMode(RECENTER_PIN, INPUT_PULLUP);
+#endif
+#ifdef IMU_RECENTER_AT_START
+  if (imuAvailable()) {
+    uint32_t t0 = millis();
+    while (millis() - t0 < 1000) { updateIMU(); delay(2); }  // let the filter settle
+    recenterIMU();
+    Serial.println("IMU: recentered at start");
+  }
+#endif
+#endif
+
+  buildScaleLUT();
 
 #ifdef DISPLAY_BACKLIGHT
   pinMode(DISPLAY_BACKLIGHT, OUTPUT);
@@ -96,11 +174,13 @@ void setup(void) {
     eye[e].display->setRotation(eyeInfo[e].rotation);
   }
 
+#ifdef MIRROR_EYES
   // Mirror first display in X
   const uint8_t mirrorTFT[]  = { 0x8, 0x20, 0x40, 0xE0 };
   eye[0].display->sendCommand(GC9A01A_MADCTL, &mirrorTFT[eyeInfo[0].rotation & 3], 1);
+#endif
 
-#ifdef DISPLAY_BACKL IGHT
+#ifdef DISPLAY_BACKLIGHT
   analogWrite(DISPLAY_BACKLIGHT, BACKLIGHT_MAX);
 #endif
   for (e = 0; e < NUM_EYES; e++) {
@@ -111,41 +191,50 @@ void setup(void) {
 }
 
 // -------------------- drawEye --------------------------------------------
-SPISettings settings(SPI_FREQ, MSBFIRST, SPI_MODE0);
-
 void drawEye(uint8_t e, uint16_t iScale, uint16_t scleraX, uint16_t scleraY, uint8_t uT, uint8_t lT) {
-  uint8_t  screenX, screenY;
-  uint16_t scleraXsave;
-  int16_t  irisX, irisY;
   uint16_t p, a;
   uint32_t d;
 
-  uint32_t irisThreshold = (DISPLAY_SIZE * (1023 - iScale) + 512) / 1024;
-  uint32_t irisScale     = IRIS_MAP_HEIGHT * 65536 / irisThreshold;
+  // Iris math runs in artwork pixels, same as Adafruit's original
+  uint32_t irisThreshold = (ART_SIZE * (1023 - iScale) + 512) / 1024;
+  uint32_t irisScale     = irisThreshold ? (uint32_t)IRIS_MAP_HEIGHT * 65536 / irisThreshold : 0;
 
-  scleraXsave = scleraX;
-  irisY       = scleraY - (SCLERA_HEIGHT - IRIS_HEIGHT) / 2;
+  const int16_t irisX0 = (int16_t)scleraX - (int16_t)(SCLERA_WIDTH  - IRIS_WIDTH ) / 2;
+  const int16_t irisY0 = (int16_t)scleraY - (int16_t)(SCLERA_HEIGHT - IRIS_HEIGHT) / 2;
 
-  for (screenY = 0; screenY < SCREEN_HEIGHT; screenY++, scleraY++, irisY++) {
-    scleraX = scleraXsave;
-    irisX   = scleraXsave - (SCLERA_WIDTH - IRIS_WIDTH) / 2;
-    for (screenX = 0; screenX < SCREEN_WIDTH; screenX++, scleraX++, irisX++) {
-      if ((lower[screenY][screenX] <= lT) || (upper[screenY][screenX] <= uT)) {
+  for (uint16_t y = 0; y < DISPLAY_SIZE; y++) {
+    const uint8_t vy = artLUT[y];
+    if (vy == OFF_ART) {                      // outside the eye (EYE_ZOOM < 100)
+      for (uint16_t x = 0; x < DISPLAY_SIZE; x++) eye[e].display->drawPixel(x, y, 0);
+      continue;
+    }
+    const int16_t sy = (int16_t)scleraY + vy;
+    const int16_t iy = irisY0 + vy;
+
+    for (uint16_t x = 0; x < DISPLAY_SIZE; x++) {
+      const uint8_t ux = artLUT[x];
+      if (ux == OFF_ART) {
         p = 0;
-      } else if ((irisY < 0) || (irisY >= IRIS_HEIGHT) || (irisX < 0) || (irisX >= IRIS_WIDTH)) {
-        p = sclera[scleraY][scleraX];
+      } else if ((lower[vy][ux] <= lT) || (upper[vy][ux] <= uT)) {
+        p = 0;                                // eyelid
       } else {
-        p = polar[irisY][irisX];
-        d = p & 0x7F;
-        if (d < irisThreshold) {
-          d = d * irisScale / 65536;
-          a = (IRIS_MAP_WIDTH * (p >> 7)) / 512;
-          p = iris[d][a];
+        const int16_t sx = (int16_t)scleraX + ux;
+        const int16_t ix = irisX0 + ux;
+        if ((iy < 0) || (iy >= IRIS_HEIGHT) || (ix < 0) || (ix >= IRIS_WIDTH)) {
+          p = sclera[sy][sx];
         } else {
-          p = sclera[scleraY][scleraX];
+          p = polar[iy][ix];
+          d = p & 0x7F;
+          if (d < irisThreshold) {
+            d = d * irisScale / 65536;
+            a = (IRIS_MAP_WIDTH * (p >> 7)) / 512;
+            p = iris[d][a];
+          } else {
+            p = sclera[sy][sx];
+          }
         }
       }
-      eye[e].display->drawPixel(screenX, screenY, p);
+      eye[e].display->drawPixel(x, y, p);
     }
   }
 
@@ -172,10 +261,40 @@ const uint8_t ease[] PROGMEM = {
 uint32_t timeOfLastBlink = 0L, timeToNextBlink = 0L;
 #endif
 
+// Eyes wander on their own: quick moves to random points, random pauses.
+void autonomousGaze(uint32_t t, int16_t &eyeX, int16_t &eyeY) {
+  static int16_t  eyeOldX = 512, eyeOldY = 512, eyeNewX = 512, eyeNewY = 512;
+  static uint32_t eyeMoveStartTime = 0L;
+  static int32_t  eyeMoveDuration  = 0L;
+  static boolean  eyeInMotion      = false;
+
+  int32_t dt = t - eyeMoveStartTime;
+  if (eyeInMotion) {
+    if (dt >= eyeMoveDuration) {
+      eyeInMotion = false; eyeMoveDuration = random(3000000);
+      eyeMoveStartTime = t; eyeX = eyeOldX = eyeNewX; eyeY = eyeOldY = eyeNewY;
+    } else {
+      int16_t e = ease[255 * dt / eyeMoveDuration] + 1;
+      eyeX = eyeOldX + (((eyeNewX - eyeOldX) * e) / 256);
+      eyeY = eyeOldY + (((eyeNewY - eyeOldY) * e) / 256);
+    }
+  } else {
+    eyeX = eyeOldX; eyeY = eyeOldY;
+    if (dt > eyeMoveDuration) {
+      int16_t dx, dy;
+      do {
+        eyeNewX = random(1024); eyeNewY = random(1024);
+        dx = (eyeNewX * 2) - 1023; dy = (eyeNewY * 2) - 1023;
+      } while ((dx * dx + dy * dy) > (1023 * 1023));
+      eyeMoveDuration = random(72000, 144000); eyeMoveStartTime = t; eyeInMotion = true;
+    }
+  }
+}
+
 void frame(uint16_t iScale) {
   static uint32_t frames   = 0;
   static uint8_t  eyeIndex = 0;
-  int16_t         eyeX, eyeY;
+  int16_t         eyeX = 512, eyeY = 512;
 
   if (++eyeIndex >= NUM_EYES) eyeIndex = 0;
 #if defined(USE_ASYNC_UPDATES)
@@ -186,43 +305,53 @@ void frame(uint16_t iScale) {
   uint32_t t = micros();
   if (!(++frames & 255)) {
     uint32_t elapsed = (millis() - startTime) / 1000;
-    if (elapsed) Serial.println(frames / elapsed);
+    if (elapsed) Serial.println(frames / elapsed);   // frames per second
   }
 
+  // ---- Gaze: IMU, then joystick, otherwise wander on their own ----
+  bool gazeSet = false;
 #ifdef USE_IMU
-  updateIMU();
-  eyeX = getIMUEyeX();   // 0..1023
-  eyeY = getIMUEyeY();   // 0..1023
-#else
-  static int16_t  eyeOldX=512, eyeOldY=512, eyeNewX=512, eyeNewY=512;
-  static uint32_t eyeMoveStartTime = 0L; static int32_t eyeMoveDuration = 0L;
-  static boolean  eyeInMotion=false;
-  int32_t dt = t - eyeMoveStartTime;
-  if (eyeInMotion) {
-    if (dt >= eyeMoveDuration) { eyeInMotion=false; eyeMoveDuration=random(3000000);
-      eyeMoveStartTime=t; eyeX=eyeOldX=eyeNewX; eyeY=eyeOldY=eyeNewY; }
-    else { int16_t e = ease[255 * dt / eyeMoveDuration] + 1;
-      eyeX = eyeOldX + (((eyeNewX - eyeOldX) * e) / 256);
-      eyeY = eyeOldY + (((eyeNewY - eyeOldY) * e) / 256); }
-  } else {
-    eyeX=eyeOldX; eyeY=eyeOldY;
-    if (dt > eyeMoveDuration) {
-      int16_t dx,dy; uint32_t d; do {
-        eyeNewX=random(1024); eyeNewY=random(1024);
-        dx=(eyeNewX*2)-1023; dy=(eyeNewY*2)-1023;
-      } while ((d=(dx*dx+dy*dy))>(1023*1023));
-      eyeMoveDuration=random(72000,144000); eyeMoveStartTime=t; eyeInMotion=true;
-    }
+  if (imuAvailable()) {
+#if defined(RECENTER_PIN) && (RECENTER_PIN >= 0)
+    if (digitalRead(RECENTER_PIN) == LOW) recenterIMU();
+#endif
+    updateIMU();
+    eyeX = getIMUEyeX();   // 0..1023
+    eyeY = getIMUEyeY();   // 0..1023
+    gazeSet = true;
   }
 #endif
+#if defined(JOYSTICK_X_PIN) && (JOYSTICK_X_PIN >= 0) && \
+    defined(JOYSTICK_Y_PIN) && (JOYSTICK_Y_PIN >= 0)
+  if (!gazeSet) {
+    eyeX = analogRead(JOYSTICK_X_PIN);
+    eyeY = analogRead(JOYSTICK_Y_PIN);
+#ifdef JOYSTICK_X_FLIP
+    eyeX = 1023 - eyeX;
+#endif
+#ifdef JOYSTICK_Y_FLIP
+    eyeY = 1023 - eyeY;
+#endif
+    int16_t dx = (eyeX * 2) - 1023, dy = (eyeY * 2) - 1023;   // keep inside a circle
+    int32_t d2 = (int32_t)dx * dx + (int32_t)dy * dy;
+    if (d2 > (1023L * 1023L)) {
+      int32_t d = (int32_t)sqrtf((float)d2);
+      eyeX = ((dx * 1023L / d) + 1023) / 2;
+      eyeY = ((dy * 1023L / d) + 1023) / 2;
+    }
+    gazeSet = true;
+  }
+#endif
+  if (!gazeSet) autonomousGaze(t, eyeX, eyeY);
 
+  // ---- Blinking ----
 #ifdef AUTOBLINK
   if ((t - timeOfLastBlink) >= timeToNextBlink) {
     timeOfLastBlink = t;
     uint32_t blinkDuration = random(36000, 72000);
     for (uint8_t e = 0; e < NUM_EYES; e++) {
       if (eye[e].blink.state == NOBLINK) {
-        eye[e].blink.state=ENBLINK; eye[e].blink.startTime=t; eye[e].blink.duration=blinkDuration;
+        eye[e].blink.state = ENBLINK; eye[e].blink.startTime = t; eye[e].blink.duration = blinkDuration;
       }
     }
     timeToNextBlink = blinkDuration * 3 + random(4000000);
@@ -231,13 +360,13 @@ void frame(uint16_t iScale) {
 
   if (eye[eyeIndex].blink.state) {
     if ((t - eye[eyeIndex].blink.startTime) >= eye[eyeIndex].blink.duration) {
-      bool held=false;
+      bool held = false;
 #if defined(BLINK_PIN) && (BLINK_PIN >= 0)
       held = held || (digitalRead(BLINK_PIN) == LOW);
 #endif
       if (eyeInfo[eyeIndex].wink >= 0) held = held || (digitalRead(eyeInfo[eyeIndex].wink) == LOW);
       if ((eye[eyeIndex].blink.state == ENBLINK) && held) {
-        // stay ENBLINK
+        // stay closed while the button is held
       } else {
         if (++eye[eyeIndex].blink.state > DEBLINK) {
           eye[eyeIndex].blink.state = NOBLINK;
@@ -252,7 +381,7 @@ void frame(uint16_t iScale) {
     if (digitalRead(BLINK_PIN) == LOW) {
       uint32_t blinkDuration = random(36000, 72000);
       for (uint8_t e = 0; e < NUM_EYES; e++) if (eye[e].blink.state == NOBLINK) {
-        eye[e].blink.state=ENBLINK; eye[e].blink.startTime=t; eye[e].blink.duration=blinkDuration;
+        eye[e].blink.state = ENBLINK; eye[e].blink.startTime = t; eye[e].blink.duration = blinkDuration;
       }
     } else
 #endif
@@ -263,14 +392,16 @@ void frame(uint16_t iScale) {
     }
   }
 
-  // Map gaze to pixels and render
-  int16_t eyeXpx = map(eyeX, 0, 1023, 0, SCLERA_WIDTH  - DISPLAY_SIZE);
-  int16_t eyeYpx = map(eyeY, 0, 1023, 0, SCLERA_HEIGHT - DISPLAY_SIZE);
-  if (eyeIndex == 1) eyeXpx = (SCLERA_WIDTH - DISPLAY_SIZE) - eyeXpx;
-  if (NUM_EYES > 1) eyeXpx += 4;
-  if (eyeXpx > (SCLERA_WIDTH - DISPLAY_SIZE)) eyeXpx = (SCLERA_WIDTH - DISPLAY_SIZE);
+  // ---- Map gaze to artwork pixels and render ----
+  int16_t eyeXpx = map(eyeX, 0, 1023, 0, SCLERA_WIDTH  - ART_SIZE);
+  int16_t eyeYpx = map(eyeY, 0, 1023, 0, SCLERA_HEIGHT - ART_SIZE);
+#ifdef MIRROR_EYES
+  if (eyeIndex == 1) eyeXpx = (SCLERA_WIDTH - ART_SIZE) - eyeXpx;
+#endif
+  if (NUM_EYES > 1) eyeXpx += 4;   // eyes very slightly crossed, like they're focused nearby
+  if (eyeXpx > (SCLERA_WIDTH - ART_SIZE)) eyeXpx = (SCLERA_WIDTH - ART_SIZE);
 
-  static uint16_t uThreshold = DISPLAY_SIZE; uint16_t lThreshold, n;
+  static uint16_t uThreshold = ART_SIZE; uint16_t lThreshold, n;
 #ifdef TRACKING
   int16_t sampleX = SCLERA_WIDTH  / 2 - (eyeXpx / 2);
   int16_t sampleY = SCLERA_HEIGHT / 2 - (eyeYpx + IRIS_HEIGHT / 4);

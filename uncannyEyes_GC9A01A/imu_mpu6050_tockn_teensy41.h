@@ -96,9 +96,22 @@ static inline void rotateYaw90(float ax, float ay, float gx, float gy,
 }
 
 // ---------- Implementation ----------
+#ifndef IMU_I2C_ADDR
+#define IMU_I2C_ADDR           0x68    // GY-521 with AD0 low (default)
+#endif
+
 static inline void initIMU() {
   Wire.begin();
   Wire.setClock(IMU_I2C_CLOCK_HZ);
+
+  // Is an MPU6050 actually connected? If not, the sketch falls back to
+  // eyes that move on their own instead of freezing in the center.
+  Wire.beginTransmission(IMU_I2C_ADDR);
+  if (Wire.endTransmission() != 0) {
+    imu_connected = false;
+    Serial.println("IMU: no MPU6050 found -- eyes will move on their own.");
+    return;
+  }
 
   Serial.println("IMU: init MPU6050 (GY-521)...");
   mpu.begin();
