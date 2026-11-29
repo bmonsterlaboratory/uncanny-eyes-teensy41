@@ -15,8 +15,12 @@
 
 // Enable ONE of these #includes -- HUGE graphics tables for various eyes:
 #if( DISPLAY_SIZE == 240 )
-#include "graphics/default_large.h"   // 240x240
+// 240x240 eyes -- enable ONE:
+#include "graphics/default_large.h"     // Human-ish hazel eye -OR-
+//#include "graphics/dragonEye_240.h"   // Slit pupil fiery dragon/demon eye -OR-
+//#include "graphics/catEye_240.h"      // Cartoonish cat (flat "2D" colors)
 #else
+// 128x128 eyes (Adafruit originals) -- only for DISPLAY_SIZE 128
 #include "graphics/defaultEye.h"      // Standard human-ish hazel eye -OR-
 //#include "graphics/dragonEye.h"     // Slit pupil fiery dragon/demon eye -OR-
 //#include "graphics/noScleraEye.h"   // Large iris, no sclera -OR-
