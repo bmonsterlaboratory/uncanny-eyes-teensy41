@@ -32,6 +32,24 @@
 // Faster frame rate: send one eye to its screen while drawing the other.
 #define USE_ASYNC_UPDATES
 
+// ---- Light squint (photoresistor) ----
+// Shine a light at a photoresistor and the eyes squint, hold a moment, then
+// open back up. Wiring: photoresistor from 3.3V to SQUINT_PIN, and a 10K
+// resistor from SQUINT_PIN to GND (more light = higher reading).
+// Leave USE_SQUINT off if no photoresistor is connected -- a floating pin
+// gives random readings.
+// #define USE_SQUINT
+#define SQUINT_PIN          A0    // Teensy 4.1 pin 14
+// #define SQUINT_PIN_FLIP        // use if the reading goes DOWN when you shine a light
+#define SQUINT_LIGHT_START  375   // reading where squinting starts
+#define SQUINT_LIGHT_FULL   600   // reading for a full squint
+#define SQUINT_MIN_OPEN     25    // how open the eye stays at full squint, in percent (lower = tighter squint)
+#define SQUINT_CLOSE_SPEED  8     // smaller = squints faster
+#define SQUINT_OPEN_SPEED   7     // smaller = opens back up faster
+#define SQUINT_HOLD_MS      3000  // keep squinting this long after the light goes away
+#define SQUINT_STYLE        0     // 0 = straight top/bottom edges, 1 = eyelids come down (heavy-lidded)
+#define SQUINT_DEBUG              // print light readings once a second (for setting the numbers above)
+
 // ---- IMU options (only used with USE_IMU) ----
 
 // Recenter button: press to make the current tilt "looking straight ahead".
@@ -120,6 +138,51 @@ void buildScaleLUT() {
   }
 }
 
+// -------------------- light squint ---------------------------------------
+// (LIGHT_PIN in config.h can use the same photoresistor: pupils shrink AND eyes squint.)
+#ifdef USE_SQUINT
+static float squintLevel = 0.0f;   // 0.0 = eyes normal, 1.0 = full squint
+
+#if defined(JOYSTICK_X_PIN) && defined(JOYSTICK_Y_PIN)
+static_assert(JOYSTICK_X_PIN != SQUINT_PIN && JOYSTICK_Y_PIN != SQUINT_PIN,
+              "SQUINT_PIN is the same pin as the joystick -- move one of them");
+#endif
+
+void updateSquint() {
+  static uint32_t lastLightTime = 0;   // last time bright light was seen
+  int light = analogRead(SQUINT_PIN);
+#ifdef SQUINT_PIN_FLIP
+  light = 1023 - light;
+#endif
+  const uint32_t now = millis();
+  float target;
+
+  if (light > SQUINT_LIGHT_START) {
+    lastLightTime = now;
+    target = (light >= SQUINT_LIGHT_FULL) ? 1.0f :
+             (float)(light - SQUINT_LIGHT_START) / (float)(SQUINT_LIGHT_FULL - SQUINT_LIGHT_START);
+  } else if (now - lastLightTime < SQUINT_HOLD_MS) {
+    target = squintLevel;              // light's gone, hold the squint a moment
+  } else {
+    target = 0.0f;                     // open back up
+  }
+
+  const float speed = (target > squintLevel) ? SQUINT_CLOSE_SPEED : SQUINT_OPEN_SPEED;
+  squintLevel += (target - squintLevel) / speed;
+  if (squintLevel < 0.01f) squintLevel = 0.0f;
+  if (squintLevel > 0.99f) squintLevel = 1.0f;
+
+#ifdef SQUINT_DEBUG
+  static uint32_t lastDebug = 0;
+  if (now - lastDebug > 1000) {
+    Serial.printf("SQUINT light=%d target=%.2f squint=%.2f%s\n", light, target, squintLevel,
+                  light == 0 ? "  (reading 0: check photoresistor wiring)" : "");
+    lastDebug = now;
+  }
+#endif
+}
+#endif // USE_SQUINT
+
 // -------------------- setup ----------------------------------------------
 void setup(void) {
   uint8_t e;
@@ -202,9 +265,21 @@ void drawEye(uint8_t e, uint16_t iScale, uint16_t scleraX, uint16_t scleraY, uin
   const int16_t irisX0 = (int16_t)scleraX - (int16_t)(SCLERA_WIDTH  - IRIS_WIDTH ) / 2;
   const int16_t irisY0 = (int16_t)scleraY - (int16_t)(SCLERA_HEIGHT - IRIS_HEIGHT) / 2;
 
+#if defined(USE_SQUINT) && (SQUINT_STYLE == 0)
+  // Squint: only a band across the middle of the eye stays visible
+  const uint16_t eyeSpan    = (EYE_ZOOM >= 100) ? DISPLAY_SIZE : DISPLAY_SIZE * EYE_ZOOM / 100;
+  const uint16_t openRows   = eyeSpan * (1.0f - squintLevel * (100 - SQUINT_MIN_OPEN) / 100.0f);
+  const uint16_t bandTop    = (DISPLAY_SIZE - openRows) / 2;
+  const uint16_t bandBottom = bandTop + openRows;
+#endif
+
   for (uint16_t y = 0; y < DISPLAY_SIZE; y++) {
     const uint8_t vy = artLUT[y];
-    if (vy == OFF_ART) {                      // outside the eye (EYE_ZOOM < 100)
+    bool blankRow = (vy == OFF_ART);          // outside the eye (EYE_ZOOM < 100)
+#if defined(USE_SQUINT) && (SQUINT_STYLE == 0)
+    if (y < bandTop || y >= bandBottom) blankRow = true;   // squinted shut
+#endif
+    if (blankRow) {
       for (uint16_t x = 0; x < DISPLAY_SIZE; x++) eye[e].display->drawPixel(x, y, 0);
       continue;
     }
@@ -344,6 +419,12 @@ void frame(uint16_t iScale) {
 #endif
   if (!gazeSet) autonomousGaze(t, eyeX, eyeY);
 
+#ifdef USE_SQUINT
+  updateSquint();
+  // Squinting eyes look straight ahead instead of up/down
+  eyeY = 512 + (int16_t)((eyeY - 512) * (1.0f - squintLevel));
+#endif
+
   // ---- Blinking ----
 #ifdef AUTOBLINK
   if ((t - timeOfLastBlink) >= timeToNextBlink) {
@@ -421,6 +502,17 @@ void frame(uint16_t iScale) {
   } else {
     n = uThreshold;
   }
+
+#if defined(USE_SQUINT) && (SQUINT_STYLE == 1)
+  // Squint: push both eyelids partway closed
+  {
+    // 0.55 keeps a full squint from turning into a closed blink
+    // (about 0.4 of the way closed at the default SQUINT_MIN_OPEN of 25)
+    const float k = squintLevel * (100 - SQUINT_MIN_OPEN) / 100.0f * 0.55f;
+    n          += (uint16_t)((254 - n) * k);
+    lThreshold += (uint16_t)((254 - lThreshold) * k);
+  }
+#endif
 
   drawEye(eyeIndex, iScale, eyeXpx, eyeYpx, n, lThreshold);
 }
